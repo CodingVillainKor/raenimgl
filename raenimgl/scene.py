@@ -23,7 +23,7 @@ class LiveSound:
     spot when the block runs again.
 
     Times are kept on the render clock: while fast-forwarding to self.embed(),
-    play()/playw() only take 0.1s each, and the time they'd have taken in the
+    play()/playw()/wait() only take 0.1s each, and the time they'd have taken in the
     render is added up in _ff_lag. Sounds stay silent through the fast-forward,
     and a block run after embed() hears them from where the render would be,
     e.g. a narration added at the top of construct().
@@ -93,6 +93,23 @@ class LiveSound:
         start = self.get_time()
         play(*animations, **{**kwargs, "run_time": 0.1})
         self._ff_lag += run_time - (self.get_time() - start)
+
+    def _wait_fast_forward(self, wait, duration):
+        # Same for wait(): 0.1s in the window, the rest goes on the render clock
+        if duration is None:
+            duration = self.default_wait_time
+        start = self.get_time()
+        wait(min(duration, 0.1))
+        self._ff_lag += max(duration - (self.get_time() - start), 0)
+
+    def _can_fast_forward_wait(self, stop_condition, ignore_presenter_mode):
+        # A wait on a stop_condition or a presenter-mode hold is waiting for
+        # something, not just time: leave those to Scene.wait()
+        return (
+            self._fast_forward()
+            and stop_condition is None
+            and not (self.presenter_mode and not ignore_presenter_mode)
+        )
 
     def tear_down(self):
         # Cut the movie's audio where the last frame ends, rather than let a
@@ -227,6 +244,12 @@ class Scene2D(LiveSound, Scene, RaenimScene):
         else:
             super().play(*args, **kwargs)
 
+    def wait(self, duration=None, stop_condition=None, note=None, ignore_presenter_mode=False):
+        if self._can_fast_forward_wait(stop_condition, ignore_presenter_mode):
+            self._wait_fast_forward(super().wait, duration)
+        else:
+            super().wait(duration, stop_condition, note, ignore_presenter_mode)
+
     def point_mouse_to(
         self,
         point: Mobject | np.ndarray,
@@ -258,6 +281,12 @@ class Scene3D(LiveSound, ThreeDScene, RaenimScene):
             self._play_fast_forward(super().play, args, kwargs)
         else:
             super().play(*args, **kwargs)
+
+    def wait(self, duration=None, stop_condition=None, note=None, ignore_presenter_mode=False):
+        if self._can_fast_forward_wait(stop_condition, ignore_presenter_mode):
+            self._wait_fast_forward(super().wait, duration)
+        else:
+            super().wait(duration, stop_condition, note, ignore_presenter_mode)
 
     def construct(self):
         pass
