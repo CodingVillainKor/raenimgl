@@ -2,6 +2,9 @@ from manimlib import *
 from functools import wraps
 from addict import Dict
 from types import GeneratorType
+import tempfile
+
+from PIL import ImageFilter
 
 from manimlib.utils.sounds import get_full_sound_file_path
 
@@ -218,6 +221,55 @@ class RaenimScene:
             self._overlay.to_front([obj for obj in self.mobjects_wo_overlay])
         return self._overlay
 
+    # How much whatever the overlay covers gets blurred, in pixels at 1080p.
+    # Set it to 0 (on the scene class or instance) to turn the blur off.
+    overlay_blur = 10
+
+    def _overlay_blur_pre(self, animations):
+        # The overlay is about to come in: photograph what it will cover, that
+        # is everything not raised above it, and lay that down blurred under it.
+        # Taken here rather than when self.overlay is first read, since scenes
+        # usually raise the things they spotlight only after reading it.
+        ol = getattr(self, "_overlay", None)
+        if ol is None or not self.overlay_blur or ol in self.mobjects:
+            return
+        if not any(mob is ol for anim in animations for mob in _animated_mobjects(anim)):
+            return
+        self._drop_overlay_blur()
+        behind = [
+            mob for mob in self.mobjects
+            if mob is not ol and max(sm.z_index for sm in mob.get_family()) <= ol.z_index
+        ]
+        self.camera.capture(*behind)
+        image = self.camera.get_image().convert("RGB")
+        image = image.filter(ImageFilter.GaussianBlur(self.overlay_blur * image.width / 1920))
+        if getattr(self, "_overlay_blur_dir", None) is None:
+            self._overlay_blur_dir = tempfile.mkdtemp(prefix="raenimgl_blur_")
+        self._overlay_blur_count = getattr(self, "_overlay_blur_count", 0) + 1
+        path = os.path.join(self._overlay_blur_dir, f"{self._overlay_blur_count}.png")
+        image.save(path)
+
+        # Pinned to the screen, so it lines up however the camera sits; fades
+        # with the overlay, whose own fill opacity is the full strength
+        blur = ImageMobject(path, height=FRAME_HEIGHT).fix_in_frame().set_z_index(ol.z_index)
+        full = ol.get_fill_opacity() or 1
+        blur.add_updater(lambda m: m.set_opacity(min(ol.get_fill_opacity() / full, 1)))
+        self._overlay_blur_mob = blur
+        self.add(blur)
+
+    def _overlay_blur_post(self):
+        # Once the overlay has gone, take the blur with it
+        ol = getattr(self, "_overlay", None)
+        if ol is not None and ol not in self.mobjects:
+            self._drop_overlay_blur()
+
+    def _drop_overlay_blur(self):
+        blur = getattr(self, "_overlay_blur_mob", None)
+        if blur is not None:
+            blur.clear_updaters()
+            self.remove(blur)
+            self._overlay_blur_mob = None
+
     @property
     def mobjects_wo_overlay(self):
         mobs = self.mobjects_
@@ -239,10 +291,12 @@ class Scene2D(LiveSound, Scene, RaenimScene):
         super().setup()
 
     def play(self, *args, **kwargs):
+        self._overlay_blur_pre(args)
         if self._fast_forward():
             self._play_fast_forward(super().play, args, kwargs)
         else:
             super().play(*args, **kwargs)
+        self._overlay_blur_post()
 
     def wait(self, duration=None, stop_condition=None, note=None, ignore_presenter_mode=False):
         if self._can_fast_forward_wait(stop_condition, ignore_presenter_mode):
@@ -277,10 +331,12 @@ class Scene3D(LiveSound, ThreeDScene, RaenimScene):
         super().setup()
 
     def play(self, *args, **kwargs):
+        self._overlay_blur_pre(args)
         if self._fast_forward():
             self._play_fast_forward(super().play, args, kwargs)
         else:
             super().play(*args, **kwargs)
+        self._overlay_blur_post()
 
     def wait(self, duration=None, stop_condition=None, note=None, ignore_presenter_mode=False):
         if self._can_fast_forward_wait(stop_condition, ignore_presenter_mode):
@@ -350,6 +406,16 @@ if not getattr(_ISE.launch, "_raenim_marks_embed", False):
 # construct() at normal speed instead of fast-forwarding to self.embed().
 # The request lives on manim_config.run because reload() re-creates the scene
 # (and may re-import this module), while manim_config survives the reload.
+def _animated_mobjects(anim):
+    # The mobjects an animation (or .animate builder) moves, through groups
+    # like LaggedStart / AnimationGroup
+    mob = getattr(anim, "mobject", None)
+    if mob is not None:
+        yield mob
+    for sub in getattr(anim, "animations", []):
+        yield from _animated_mobjects(sub)
+
+
 def request_normal_speed_reload():
     manim_config.run.raenim_normal_speed = True
     print("Next reload() plays at normal speed.")
